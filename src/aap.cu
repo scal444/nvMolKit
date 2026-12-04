@@ -32,7 +32,7 @@ namespace nvMolKit {
 namespace {
 
 constexpr int           kMaxAtoms        = 128;
-//! Pairs up to this many atoms keep their transport plan in shared memory; larger pairs use global scratch.
+//! Pairs up to this many atoms keep their Sinkhorn kernel in shared memory; larger pairs use global scratch.
 constexpr int           kSharedAtoms     = 64;
 constexpr int           kSharedStride    = kSharedAtoms + 1;
 constexpr int           kThreads         = 256;
@@ -451,34 +451,18 @@ template <typename Value> __device__ __forceinline__ float warpLogSumExp(const i
   return maximum + logf(warpSum(sum));
 }
 
-//! Subtracts the log-sum-exp of each row (or column) of the square transport plan, one warp per line.
-template <bool Rows> __device__ void normalizeLines(float* transport, const int squareSize) {
-  constexpr int kWarps = kThreads / 32;
-  const int     lane   = static_cast<int>(threadIdx.x) % 32;
-  for (int line = static_cast<int>(threadIdx.x) / 32; line < squareSize; line += kWarps) {
-    const auto at = [&](const int offset) -> float& {
-      return Rows ? transport[line * kSharedStride + offset] : transport[offset * kSharedStride + line];
-    };
-    const float normalizer = warpLogSumExp(squareSize, at);
-    for (int offset = lane; offset < squareSize; offset += 32) {
-      at(offset) -= normalizer;
-    }
-  }
-}
-
-//! Large-pair counterpart of normalizeLines: stores each row (or column) normalizer of the implicit log plan
-//! affinity / temperature - rowPotential - columnPotential in @p potential, given the other axis's @p opposite.
+//! Stores in @p potential the log-sum-exp of each row (or column) of the log transport plan
+//! logKernel - rowPotential - columnPotential, given the other axis's @p opposite potentials. One warp per line.
 template <bool Rows>
-__device__ void updatePotentials(const float* affinity,
-                                 const int    squareSize,
-                                 const float  temperature,
-                                 const float* opposite,
-                                 float*       potential) {
+__device__ __forceinline__ void updatePotentials(const float* logKernel,
+                                                 const int    stride,
+                                                 const int    squareSize,
+                                                 const float* opposite,
+                                                 float*       potential) {
   constexpr int kWarps = kThreads / 32;
   for (int line = static_cast<int>(threadIdx.x) / 32; line < squareSize; line += kWarps) {
     const float normalizer = warpLogSumExp(squareSize, [&](const int offset) {
-      const float score = Rows ? affinity[line * squareSize + offset] : affinity[offset * squareSize + line];
-      return score / temperature - opposite[offset];
+      return (Rows ? logKernel[line * stride + offset] : logKernel[offset * stride + line]) - opposite[offset];
     });
     if (threadIdx.x % 32 == 0) {
       potential[line] = normalizer;
@@ -537,27 +521,29 @@ __device__ __forceinline__ float blockSimilarity(float matched, const int leftCo
   return total / (2.0F * static_cast<float>(leftCount) - total + 1e-10F);
 }
 
-//! Sinkhorn for pairs larger than kSharedAtoms, whose plan does not fit shared memory on every supported GPU. The
-//! affinity matrix goes to this block's global scratch and the log transport plan stays implicit as
-//! affinity / temperature - rowPotential[row] - columnPotential[column]: each normalization of the shared path
-//! subtracts one value per line, so only the accumulated per-line totals are stored.
-__device__ float largePairSimilarity(const AapDeviceView& view,
-                                     const int            leftStart,
-                                     const int            rightStart,
-                                     const int            leftCount,
-                                     const int            candidateAtoms,
-                                     const float          temperature,
-                                     const int            iterations,
-                                     float*               affinity,
-                                     float*               potentials,
-                                     float*               partials) {
+//! Fixed-iteration log-domain Sinkhorn similarity of one pair. Only the log kernel score / temperature is stored, in
+//! @p logKernel with row @p stride; the log transport plan stays implicit as
+//! logKernel[row][column] - rowPotential[row] - columnPotential[column].
+__device__ __forceinline__ float sinkhornSimilarity(const AapDeviceView& view,
+                                                    const int            leftStart,
+                                                    const int            rightStart,
+                                                    const int            leftCount,
+                                                    const int            candidateAtoms,
+                                                    const float          temperature,
+                                                    const int            iterations,
+                                                    float*               logKernel,
+                                                    const int            stride,
+                                                    float*               potentials,
+                                                    float*               partials) {
   const int squareSize      = max(leftCount, candidateAtoms);
   float*    rowPotential    = potentials;
   float*    columnPotential = potentials + kMaxAtoms;
 
   for (int linear = static_cast<int>(threadIdx.x); linear < squareSize * squareSize; linear += kThreads) {
-    affinity[linear] =
-      atomPairScore(view, leftStart, rightStart, leftCount, candidateAtoms, linear / squareSize, linear % squareSize);
+    const int row    = linear / squareSize;
+    const int column = linear % squareSize;
+    logKernel[row * stride + column] =
+      atomPairScore(view, leftStart, rightStart, leftCount, candidateAtoms, row, column) / temperature;
   }
   for (int line = static_cast<int>(threadIdx.x); line < squareSize; line += kThreads) {
     columnPotential[line] = 0.0F;
@@ -565,81 +551,67 @@ __device__ float largePairSimilarity(const AapDeviceView& view,
   __syncthreads();
 
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    updatePotentials<true>(affinity, squareSize, temperature, columnPotential, rowPotential);
+    updatePotentials<true>(logKernel, stride, squareSize, columnPotential, rowPotential);
     __syncthreads();
-    updatePotentials<false>(affinity, squareSize, temperature, rowPotential, columnPotential);
+    updatePotentials<false>(logKernel, stride, squareSize, rowPotential, columnPotential);
     __syncthreads();
   }
 
   float matched = 0.0F;
   for (int linear = static_cast<int>(threadIdx.x); linear < leftCount * candidateAtoms; linear += kThreads) {
-    const int   row   = linear / candidateAtoms;
-    const int   col   = linear % candidateAtoms;
-    const float score = affinity[row * squareSize + col];
-    matched += expf(score / temperature - rowPotential[row] - columnPotential[col]) * score;
+    const int   row      = linear / candidateAtoms;
+    const int   column   = linear % candidateAtoms;
+    const float logValue = logKernel[row * stride + column];
+    matched += expf(logValue - rowPotential[row] - columnPotential[column]) * (logValue * temperature);
   }
   return blockSimilarity(matched, leftCount, partials);
 }
 
 //! Block-wide AAP similarity of one ordered pair. Every thread must call this; the result is valid in all threads.
-//! Only the LargePairs instantiation carries the large-pair path, so batches without large molecules keep the
-//! register footprint and occupancy of the shared-memory path.
-template <bool LargePairs>
+//! Pairs up to kSharedAtoms keep their kernel in shared memory; larger ones use this block's global scratch, which
+//! keeps the shared footprint within every supported GPU's limit.
 __device__ float aapPairSimilarity(const AapDeviceView& view,
                                    const int            source,
                                    const int            candidate,
                                    const float          temperature,
                                    const int            iterations,
-                                   float*               affinity,
-                                   float*               transport,
-                                   float*               partials,
-                                   float*               largeAffinity) {
+                                   float*               sharedKernel,
+                                   float*               largeKernel,
+                                   float*               potentials,
+                                   float*               partials) {
   const int leftStart      = static_cast<int>(view.moleculeAtomOffsets[source]);
   const int rightStart     = static_cast<int>(view.moleculeAtomOffsets[candidate]);
   const int leftCount      = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
   const int candidateAtoms = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
   const int squareSize     = max(leftCount, candidateAtoms);
-  if constexpr (LargePairs) {
-    if (squareSize > kSharedAtoms) {
-      return largePairSimilarity(view,
-                                 leftStart,
-                                 rightStart,
-                                 leftCount,
-                                 candidateAtoms,
-                                 temperature,
-                                 iterations,
-                                 largeAffinity,
-                                 transport,
-                                 partials);
-    }
+  // Separate inlined calls let the shared-memory call use shared loads rather than generic ones.
+  if (squareSize > kSharedAtoms) {
+    return sinkhornSimilarity(view,
+                              leftStart,
+                              rightStart,
+                              leftCount,
+                              candidateAtoms,
+                              temperature,
+                              iterations,
+                              largeKernel,
+                              squareSize,
+                              potentials,
+                              partials);
   }
-
-  for (int linear = static_cast<int>(threadIdx.x); linear < squareSize * squareSize; linear += kThreads) {
-    const int   row    = linear / squareSize;
-    const int   column = linear % squareSize;
-    const float score  = atomPairScore(view, leftStart, rightStart, leftCount, candidateAtoms, row, column);
-    affinity[row * kSharedStride + column]  = score;
-    transport[row * kSharedStride + column] = score / temperature;
-  }
-  __syncthreads();
-
-  for (int iteration = 0; iteration < iterations; ++iteration) {
-    normalizeLines<true>(transport, squareSize);
-    __syncthreads();
-    normalizeLines<false>(transport, squareSize);
-    __syncthreads();
-  }
-
-  float matched = 0.0F;
-  for (int linear = static_cast<int>(threadIdx.x); linear < leftCount * candidateAtoms; linear += kThreads) {
-    const int row    = linear / candidateAtoms;
-    const int column = linear % candidateAtoms;
-    matched += expf(transport[row * kSharedStride + column]) * affinity[row * kSharedStride + column];
-  }
-  return blockSimilarity(matched, leftCount, partials);
+  return sinkhornSimilarity(view,
+                            leftStart,
+                            rightStart,
+                            leftCount,
+                            candidateAtoms,
+                            temperature,
+                            iterations,
+                            sharedKernel,
+                            kSharedStride,
+                            potentials,
+                            partials);
 }
 
-template <bool LargePairs, typename Op>
+template <typename Op>
 __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int*          candidates,
                                   const int*          candidateCount,
@@ -648,13 +620,13 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int           numItems,
                                   const float         temperature,
                                   const int           iterations,
-                                  float*              largeAffinityScratch,
+                                  float*              largeKernelScratch,
                                   const Op            op) {
-  static_assert(kSharedAtoms * kSharedStride >= 2 * kMaxAtoms, "large pairs keep their potentials in transport");
-  __shared__ float affinity[kSharedAtoms * kSharedStride];
-  __shared__ float transport[kSharedAtoms * kSharedStride];
+  __shared__ float sharedKernel[kSharedAtoms * kSharedStride];
+  __shared__ float potentials[2 * kMaxAtoms];
   __shared__ float partials[kThreads / 32];
-  float* const     largeAffinity = LargePairs ? largeAffinityScratch + blockIdx.x * kMaxAtoms * kMaxAtoms : nullptr;
+  float* const     largeKernel =
+    largeKernelScratch == nullptr ? nullptr : largeKernelScratch + blockIdx.x * kMaxAtoms * kMaxAtoms;
 
   const int count = *candidateCount;
   for (int position = static_cast<int>(blockIdx.x); position < count; position += static_cast<int>(gridDim.x)) {
@@ -666,17 +638,18 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
         continue;
       }
       // Identical descriptors score exactly 1 regardless of Sinkhorn convergence.
-      const float distance = view.groups[candidate] == view.groups[source] ?
-                               0.0F :
-                               1.0F - aapPairSimilarity<LargePairs>(view,
-                                                                    source,
-                                                                    candidate,
-                                                                    temperature,
-                                                                    iterations,
-                                                                    affinity,
-                                                                    transport,
-                                                                    partials,
-                                                                    largeAffinity);
+      float distance = 0.0F;
+      if (view.groups[candidate] != view.groups[source]) {
+        distance = 1.0F - aapPairSimilarity(view,
+                                            source,
+                                            candidate,
+                                            temperature,
+                                            iterations,
+                                            sharedKernel,
+                                            largeKernel,
+                                            potentials,
+                                            partials);
+      }
       if (threadIdx.x == 0) {
         op.visit(state, ordinal, source == candidate, distance);
       }
@@ -707,8 +680,8 @@ class AapDistanceProvider {
     const auto& offsets = hostDescriptors_.moleculeAtomOffsets;
     for (std::size_t molecule = 0; molecule + 1 < offsets.size(); ++molecule) {
       if (offsets[molecule + 1] - offsets[molecule] > kSharedAtoms) {
-        largeAffinity_.setStream(stream);
-        largeAffinity_.resize(static_cast<std::size_t>(gridSize_) * kMaxAtoms * kMaxAtoms);
+        largeKernel_.setStream(stream);
+        largeKernel_.resize(static_cast<std::size_t>(gridSize_) * kMaxAtoms * kMaxAtoms);
         break;
       }
     }
@@ -738,23 +711,16 @@ class AapDistanceProvider {
                              descriptors_.binIds.data(),
                              descriptors_.binCounts.data(),
                              groups_.data()};
-    const auto          launch = [&](const auto kernel) {
-      kernel<<<gridSize_, kThreads, 0, stream>>>(view,
-                                                 candidates_.data(),
-                                                 candidateCount_.data(),
-                                                 sources,
-                                                 numSources,
-                                                 numItems_,
-                                                 options_.sinkhornTemperature,
-                                                 options_.sinkhornIterations,
-                                                 largeAffinity_.data(),
-                                                 op);
-    };
-    if (largeAffinity_.size() > 0) {
-      launch(aapDistanceKernel<true, Op>);
-    } else {
-      launch(aapDistanceKernel<false, Op>);
-    }
+    aapDistanceKernel<<<gridSize_, kThreads, 0, stream>>>(view,
+                                                          candidates_.data(),
+                                                          candidateCount_.data(),
+                                                          sources,
+                                                          numSources,
+                                                          numItems_,
+                                                          options_.sinkhornTemperature,
+                                                          options_.sinkhornIterations,
+                                                          largeKernel_.size() == 0 ? nullptr : largeKernel_.data(),
+                                                          op);
     cudaCheckError(cudaGetLastError());
   }
 
@@ -768,8 +734,8 @@ class AapDistanceProvider {
   AsyncDeviceVector<int>   groups_;
   AsyncDeviceVector<int>   candidates_;
   AsyncDevicePtr<int>      candidateCount_;
-  //! Per-block affinity scratch for pairs above kSharedAtoms; empty when no molecule needs it.
-  AsyncDeviceVector<float> largeAffinity_;
+  //! Per-block log-kernel scratch for pairs above kSharedAtoms; empty when no molecule needs it.
+  AsyncDeviceVector<float> largeKernel_;
   int                      gridSize_ = 1;
 };
 
