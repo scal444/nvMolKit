@@ -436,6 +436,21 @@ __device__ __forceinline__ float warpSum(float value) {
   return cooperative_groups::reduce(warp, value, cooperative_groups::plus<float>());
 }
 
+//! Log-sum-exp of the @p count values produced by @p value, reduced across one warp.
+template <typename Value> __device__ __forceinline__ float warpLogSumExp(const int count, const Value& value) {
+  const int lane    = static_cast<int>(threadIdx.x) % 32;
+  float     maximum = -INFINITY;
+  for (int offset = lane; offset < count; offset += 32) {
+    maximum = fmaxf(maximum, value(offset));
+  }
+  maximum   = warpMax(maximum);
+  float sum = 0.0F;
+  for (int offset = lane; offset < count; offset += 32) {
+    sum += expf(value(offset) - maximum);
+  }
+  return maximum + logf(warpSum(sum));
+}
+
 //! Subtracts the log-sum-exp of each row (or column) of the square transport plan, one warp per line.
 template <bool Rows> __device__ void normalizeLines(float* transport, const int squareSize) {
   constexpr int kWarps = kThreads / 32;
@@ -444,18 +459,29 @@ template <bool Rows> __device__ void normalizeLines(float* transport, const int 
     const auto at = [&](const int offset) -> float& {
       return Rows ? transport[line * kSharedStride + offset] : transport[offset * kSharedStride + line];
     };
-    float maximum = -INFINITY;
-    for (int offset = lane; offset < squareSize; offset += 32) {
-      maximum = fmaxf(maximum, at(offset));
-    }
-    maximum   = warpMax(maximum);
-    float sum = 0.0F;
-    for (int offset = lane; offset < squareSize; offset += 32) {
-      sum += expf(at(offset) - maximum);
-    }
-    const float normalizer = maximum + logf(warpSum(sum));
+    const float normalizer = warpLogSumExp(squareSize, at);
     for (int offset = lane; offset < squareSize; offset += 32) {
       at(offset) -= normalizer;
+    }
+  }
+}
+
+//! Large-pair counterpart of normalizeLines: stores each row (or column) normalizer of the implicit log plan
+//! affinity / temperature - rowPotential - columnPotential in @p potential, given the other axis's @p opposite.
+template <bool Rows>
+__device__ void updatePotentials(const float* affinity,
+                                 const int    squareSize,
+                                 const float  temperature,
+                                 const float* opposite,
+                                 float*       potential) {
+  constexpr int kWarps = kThreads / 32;
+  for (int line = static_cast<int>(threadIdx.x) / 32; line < squareSize; line += kWarps) {
+    const float normalizer = warpLogSumExp(squareSize, [&](const int offset) {
+      const float score = Rows ? affinity[line * squareSize + offset] : affinity[offset * squareSize + line];
+      return score / temperature - opposite[offset];
+    });
+    if (threadIdx.x % 32 == 0) {
+      potential[line] = normalizer;
     }
   }
 }
@@ -511,21 +537,6 @@ __device__ __forceinline__ float blockSimilarity(float matched, const int leftCo
   return total / (2.0F * static_cast<float>(leftCount) - total + 1e-10F);
 }
 
-//! Log-sum-exp of the @p count values produced by @p value, reduced across one warp.
-template <typename Value> __device__ __forceinline__ float warpLogSumExp(const int count, const Value& value) {
-  const int lane    = static_cast<int>(threadIdx.x) % 32;
-  float     maximum = -INFINITY;
-  for (int offset = lane; offset < count; offset += 32) {
-    maximum = fmaxf(maximum, value(offset));
-  }
-  maximum   = warpMax(maximum);
-  float sum = 0.0F;
-  for (int offset = lane; offset < count; offset += 32) {
-    sum += expf(value(offset) - maximum);
-  }
-  return maximum + logf(warpSum(sum));
-}
-
 //! Sinkhorn for pairs larger than kSharedAtoms, whose plan does not fit shared memory on every supported GPU. The
 //! affinity matrix goes to this block's global scratch and the log transport plan stays implicit as
 //! affinity / temperature - rowPotential[row] - columnPotential[column]: each normalization of the shared path
@@ -540,10 +551,9 @@ __device__ float largePairSimilarity(const AapDeviceView& view,
                                      float*               affinity,
                                      float*               potentials,
                                      float*               partials) {
-  constexpr int kWarps          = kThreads / 32;
-  const int     squareSize      = max(leftCount, candidateAtoms);
-  float*        rowPotential    = potentials;
-  float*        columnPotential = potentials + kMaxAtoms;
+  const int squareSize      = max(leftCount, candidateAtoms);
+  float*    rowPotential    = potentials;
+  float*    columnPotential = potentials + kMaxAtoms;
 
   for (int linear = static_cast<int>(threadIdx.x); linear < squareSize * squareSize; linear += kThreads) {
     affinity[linear] =
@@ -555,24 +565,9 @@ __device__ float largePairSimilarity(const AapDeviceView& view,
   __syncthreads();
 
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    for (int row = static_cast<int>(threadIdx.x) / 32; row < squareSize; row += kWarps) {
-      const float normalizer = warpLogSumExp(squareSize, [&](const int column) {
-        return affinity[row * squareSize + column] / temperature - columnPotential[column];
-      });
-      if (threadIdx.x % 32 == 0) {
-        rowPotential[row] = normalizer;
-      }
-    }
+    updatePotentials<true>(affinity, squareSize, temperature, columnPotential, rowPotential);
     __syncthreads();
-    // Warp-per-column keeps the reduction order of the shared path; columns are strided in scratch, but L1 holds it.
-    for (int column = static_cast<int>(threadIdx.x) / 32; column < squareSize; column += kWarps) {
-      const float normalizer = warpLogSumExp(squareSize, [&](const int row) {
-        return affinity[row * squareSize + column] / temperature - rowPotential[row];
-      });
-      if (threadIdx.x % 32 == 0) {
-        columnPotential[column] = normalizer;
-      }
-    }
+    updatePotentials<false>(affinity, squareSize, temperature, rowPotential, columnPotential);
     __syncthreads();
   }
 
