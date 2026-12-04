@@ -35,9 +35,10 @@ namespace cg = cooperative_groups;
 namespace nvMolKit {
 namespace {
 
-// TODO: Support molecules with more than 64 atoms.
-constexpr int           kMaxAtoms        = 64;
-constexpr int           kSharedStride    = kMaxAtoms + 1;
+constexpr int           kMaxAtoms        = 128;
+//! Pairs up to this many atoms keep their Sinkhorn kernel in shared memory; larger pairs use global scratch.
+constexpr int           kSharedAtoms     = 64;
+constexpr int           kSharedStride    = kSharedAtoms + 1;
 constexpr int           kThreads         = 256;
 constexpr int           kWarpSize        = 32;
 constexpr int           kWarps           = kThreads / kWarpSize;
@@ -466,13 +467,14 @@ __device__ __forceinline__ float warpLogSumExp(const Warp& warp, const int count
 //! axis. One warp per line.
 template <bool Rows>
 __device__ __forceinline__ void normalizeLines(const float* scaledScores,
+                                               const int    stride,
                                                const int    squareSize,
                                                const float* otherNormalizers,
                                                float*       normalizers) {
   const Warp warp = thisWarp();
   for (int line = static_cast<int>(warp.meta_group_rank()); line < squareSize; line += kWarps) {
     const float normalizer = warpLogSumExp(warp, squareSize, [&](const int offset) {
-      return (Rows ? scaledScores[line * kSharedStride + offset] : scaledScores[offset * kSharedStride + line]) -
+      return (Rows ? scaledScores[line * stride + offset] : scaledScores[offset * stride + line]) -
              otherNormalizers[offset];
     });
     if (warp.thread_rank() == 0) {
@@ -481,24 +483,23 @@ __device__ __forceinline__ void normalizeLines(const float* scaledScores,
   }
 }
 
-//! Block-wide AAP similarity of one ordered pair. Every thread must call this; the result is valid in all threads.
+//! Block-wide Sinkhorn similarity of one ordered pair, with scaled scores in @p scaledScores at row @p stride.
 //! Sinkhorn in the log domain. The scaled scores (score / temperature) are written once and never modified; each
 //! normalization step only updates one normalizer per row or column, and the log transport plan entry is
 //! scaledScores[row][column] - rowNormalizers[row] - columnNormalizers[column].
 //! Uses __syncthreads(): cg::thread_block::sync() emits a non-aligned barrier that costs registers here.
-__device__ float aapPairSimilarity(const AapDeviceView& view,
-                                   const int            source,
-                                   const int            candidate,
-                                   const float          temperature,
-                                   const int            iterations,
-                                   float*               scaledScores,
-                                   float*               normalizers,
-                                   float*               partials) {
+__device__ __forceinline__ float sinkhornSimilarity(const AapDeviceView& view,
+                                                    const int            leftStart,
+                                                    const int            rightStart,
+                                                    const int            leftCount,
+                                                    const int            candidateAtoms,
+                                                    const float          temperature,
+                                                    const int            iterations,
+                                                    float*               scaledScores,
+                                                    const int            stride,
+                                                    float*               normalizers,
+                                                    float*               partials) {
   const int thread            = static_cast<int>(cg::this_thread_block().thread_rank());
-  const int leftStart         = static_cast<int>(view.moleculeAtomOffsets[source]);
-  const int rightStart        = static_cast<int>(view.moleculeAtomOffsets[candidate]);
-  const int leftCount         = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
-  const int candidateAtoms    = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
   const int squareSize        = max(leftCount, candidateAtoms);
   float*    rowNormalizers    = normalizers;
   float*    columnNormalizers = normalizers + kMaxAtoms;
@@ -532,7 +533,7 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
         max(view.atomPathLengths[leftStart + row], view.atomPathLengths[rightStart + column]);
       score = static_cast<float>(overlap + 1) / static_cast<float>(2 * largestPathCount - overlap + 1);
     }
-    scaledScores[row * kSharedStride + column] = score / temperature;
+    scaledScores[row * stride + column] = score / temperature;
   }
   for (int line = thread; line < squareSize; line += kThreads) {
     columnNormalizers[line] = 0.0F;
@@ -540,9 +541,9 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
   __syncthreads();
 
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    normalizeLines<true>(scaledScores, squareSize, columnNormalizers, rowNormalizers);
+    normalizeLines<true>(scaledScores, stride, squareSize, columnNormalizers, rowNormalizers);
     __syncthreads();
-    normalizeLines<false>(scaledScores, squareSize, rowNormalizers, columnNormalizers);
+    normalizeLines<false>(scaledScores, stride, squareSize, rowNormalizers, columnNormalizers);
     __syncthreads();
   }
 
@@ -550,7 +551,7 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
   for (int linear = thread; linear < leftCount * candidateAtoms; linear += kThreads) {
     const int   row         = linear / candidateAtoms;
     const int   column      = linear % candidateAtoms;
-    const float scaledScore = scaledScores[row * kSharedStride + column];
+    const float scaledScore = scaledScores[row * stride + column];
     // Transport plan entry times the original score.
     matched +=
       cuda::std::exp(scaledScore - rowNormalizers[row] - columnNormalizers[column]) * (scaledScore * temperature);
@@ -570,6 +571,50 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
   return total / (2.0F * static_cast<float>(leftCount) - total + 1e-10F);
 }
 
+//! Block-wide AAP similarity of one ordered pair. Every thread must call this; the result is valid in all threads.
+//! Pairs up to kSharedAtoms keep their scaled scores in shared memory; larger ones use this block's global scratch,
+//! which keeps the shared footprint within every supported GPU's limit.
+__device__ float aapPairSimilarity(const AapDeviceView& view,
+                                   const int            source,
+                                   const int            candidate,
+                                   const float          temperature,
+                                   const int            iterations,
+                                   float*               sharedScores,
+                                   float*               globalScores,
+                                   float*               normalizers,
+                                   float*               partials) {
+  const int leftStart      = static_cast<int>(view.moleculeAtomOffsets[source]);
+  const int rightStart     = static_cast<int>(view.moleculeAtomOffsets[candidate]);
+  const int leftCount      = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
+  const int candidateAtoms = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
+  const int squareSize     = max(leftCount, candidateAtoms);
+  // Separate inlined calls let the shared-memory call use shared loads rather than generic ones.
+  if (squareSize > kSharedAtoms) {
+    return sinkhornSimilarity(view,
+                              leftStart,
+                              rightStart,
+                              leftCount,
+                              candidateAtoms,
+                              temperature,
+                              iterations,
+                              globalScores,
+                              squareSize,
+                              normalizers,
+                              partials);
+  }
+  return sinkhornSimilarity(view,
+                            leftStart,
+                            rightStart,
+                            leftCount,
+                            candidateAtoms,
+                            temperature,
+                            iterations,
+                            sharedScores,
+                            kSharedStride,
+                            normalizers,
+                            partials);
+}
+
 template <typename Op>
 __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int*          candidates,
@@ -579,10 +624,13 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int           numItems,
                                   const float         temperature,
                                   const int           iterations,
+                                  float*              globalScoreScratch,
                                   const Op            op) {
-  __shared__ float scaledScores[kMaxAtoms * kSharedStride];
+  __shared__ float sharedScores[kSharedAtoms * kSharedStride];
   __shared__ float normalizers[2 * kMaxAtoms];
   __shared__ float partials[kWarps];
+  float* const     globalScores =
+    globalScoreScratch == nullptr ? nullptr : globalScoreScratch + blockIdx.x * kMaxAtoms * kMaxAtoms;
 
   const bool isThread0 = cg::this_thread_block().thread_rank() == 0;
   const int  count     = *candidateCount;
@@ -595,11 +643,16 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
         continue;
       }
       // Identical descriptors score exactly 1 regardless of Sinkhorn convergence.
-      const float distance =
-        view.groups[candidate] == view.groups[source] ?
-          0.0F :
-          1.0F -
-            aapPairSimilarity(view, source, candidate, temperature, iterations, scaledScores, normalizers, partials);
+      const float distance = view.groups[candidate] == view.groups[source] ? 0.0F :
+                                                                             1.0F - aapPairSimilarity(view,
+                                                                                                      source,
+                                                                                                      candidate,
+                                                                                                      temperature,
+                                                                                                      iterations,
+                                                                                                      sharedScores,
+                                                                                                      globalScores,
+                                                                                                      normalizers,
+                                                                                                      partials);
       if (isThread0) {
         op.visit(state, ordinal, source == candidate, distance);
       }
@@ -626,6 +679,15 @@ class AapDistanceProvider {
     cudaCheckError(cudaGetDevice(&device));
     cudaCheckError(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device));
     gridSize_ = std::max(1, std::min(numItems_, numSms * kBlocksPerSm));
+
+    const auto& offsets = hostDescriptors_.moleculeAtomOffsets;
+    for (std::size_t molecule = 0; molecule + 1 < offsets.size(); ++molecule) {
+      if (offsets[molecule + 1] - offsets[molecule] > kSharedAtoms) {
+        globalScoreScratch_.setStream(stream);
+        globalScoreScratch_.resize(static_cast<std::size_t>(gridSize_) * kMaxAtoms * kMaxAtoms);
+        break;
+      }
+    }
   }
 
   int size() const { return numItems_; }
@@ -652,29 +714,33 @@ class AapDistanceProvider {
                              descriptors_.binIds.data(),
                              descriptors_.binCounts.data(),
                              groups_.data()};
-    aapDistanceKernel<<<gridSize_, kThreads, 0, stream>>>(view,
-                                                          candidates_.data(),
-                                                          candidateCount_.data(),
-                                                          sources,
-                                                          numSources,
-                                                          numItems_,
-                                                          options_.sinkhornTemperature,
-                                                          options_.sinkhornIterations,
-                                                          op);
+    aapDistanceKernel<<<gridSize_, kThreads, 0, stream>>>(
+      view,
+      candidates_.data(),
+      candidateCount_.data(),
+      sources,
+      numSources,
+      numItems_,
+      options_.sinkhornTemperature,
+      options_.sinkhornIterations,
+      globalScoreScratch_.size() == 0 ? nullptr : globalScoreScratch_.data(),
+      op);
     cudaCheckError(cudaGetLastError());
   }
 
  private:
   static constexpr int kBlocksPerSm = 4;
 
-  AapOptions             options_;
-  int                    numItems_;
-  AapHostDescriptors     hostDescriptors_;
-  AapDeviceDescriptors   descriptors_;
-  AsyncDeviceVector<int> groups_;
-  AsyncDeviceVector<int> candidates_;
-  AsyncDevicePtr<int>    candidateCount_;
-  int                    gridSize_ = 1;
+  AapOptions               options_;
+  int                      numItems_;
+  AapHostDescriptors       hostDescriptors_;
+  AapDeviceDescriptors     descriptors_;
+  AsyncDeviceVector<int>   groups_;
+  AsyncDeviceVector<int>   candidates_;
+  AsyncDevicePtr<int>      candidateCount_;
+  //! Per-block log-kernel scratch for pairs above kSharedAtoms; empty when no molecule needs it.
+  AsyncDeviceVector<float> globalScoreScratch_;
+  int                      gridSize_ = 1;
 };
 
 //! Stores one candidate's similarity to the source.

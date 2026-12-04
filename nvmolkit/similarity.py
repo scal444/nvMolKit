@@ -53,7 +53,7 @@ class AAPMetric:
     ``metric="aap"`` is equivalent to ``AAPMetric()``. Fused clustering and
     selection score each selected molecule against the candidates.
 
-    Molecules must be nonempty, contain at most 64 atoms including explicit
+    Molecules must be nonempty, contain at most 128 atoms including explicit
     hydrogens, and use only single, double, triple, and aromatic bonds. Other
     inputs raise :class:`ValueError` whose second argument maps ``"none"``,
     ``"empty"``, ``"too_many_atoms"``, and ``"unsupported_bond"`` to lists of

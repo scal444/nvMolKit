@@ -56,7 +56,7 @@ class AapInvalidMoleculesError : public std::invalid_argument {
  *
  * Rooted paths are hashed into per-atom histograms and compatible atoms are
  * assigned with fixed-iteration Sinkhorn normalization. Molecules may contain
- * at most 64 atoms. Invalid molecules raise AapInvalidMoleculesError.
+ * at most 128 atoms. Invalid molecules raise AapInvalidMoleculesError.
  */
 float aapSimilarityGpu(const RDKit::ROMol& left,
                        const RDKit::ROMol& right,
