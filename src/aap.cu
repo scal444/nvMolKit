@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cuda/std/cmath>
+#include <cuda/std/limits>
 #include <exception>
 #include <limits>
 #include <map>
@@ -28,6 +30,8 @@
 #include "src/utils/device_vector.h"
 #include "src/utils/host_vector.h"
 
+namespace cg = cooperative_groups;
+
 namespace nvMolKit {
 namespace {
 
@@ -35,6 +39,8 @@ namespace {
 constexpr int           kMaxAtoms        = 64;
 constexpr int           kSharedStride    = kMaxAtoms + 1;
 constexpr int           kThreads         = 256;
+constexpr int           kWarpSize        = 32;
+constexpr int           kWarps           = kThreads / kWarpSize;
 constexpr std::uint64_t kFnvOffset       = 1469598103934665603ULL;
 constexpr std::uint64_t kFnvPrime        = 1099511628211ULL;
 constexpr std::uint64_t kSignedInt64Mask = (1ULL << 63) - 1;
@@ -424,57 +430,80 @@ __global__ void compactCandidatesKernel(const int numItems, const Op op, int* ca
   candidates[atomicAdd(count, 1)] = candidate;
 }
 
-__device__ __forceinline__ float warpMax(float value) {
-  const auto warp = cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
-  // fmaxf rather than cooperative_groups::greater so a NaN lane does not win the reduction.
-  return cooperative_groups::reduce(warp, value, [](const float a, const float b) { return fmaxf(a, b); });
+using Warp = cg::thread_block_tile<kWarpSize>;
+
+__device__ __forceinline__ Warp thisWarp() {
+  return cg::tiled_partition<kWarpSize>(cg::this_thread_block());
 }
 
-__device__ __forceinline__ float warpSum(float value) {
-  const auto warp = cooperative_groups::tiled_partition<32>(cooperative_groups::this_thread_block());
-  return cooperative_groups::reduce(warp, value, cooperative_groups::plus<float>());
+__device__ __forceinline__ float warpMax(const Warp& warp, const float value) {
+  // cuda::std::fmax rather than cg::greater so a NaN lane does not win the reduction.
+  return cg::reduce(warp, value, [](const float a, const float b) { return cuda::std::fmax(a, b); });
 }
 
-//! Subtracts the log-sum-exp of each row (or column) of the square transport plan, one warp per line.
-template <bool Rows> __device__ void normalizeLines(float* transport, const int squareSize) {
-  constexpr int kWarps = kThreads / 32;
-  const int     lane   = static_cast<int>(threadIdx.x) % 32;
-  for (int line = static_cast<int>(threadIdx.x) / 32; line < squareSize; line += kWarps) {
-    const auto at = [&](const int offset) -> float& {
-      return Rows ? transport[line * kSharedStride + offset] : transport[offset * kSharedStride + line];
-    };
-    float maximum = -INFINITY;
-    for (int offset = lane; offset < squareSize; offset += 32) {
-      maximum = fmaxf(maximum, at(offset));
-    }
-    maximum   = warpMax(maximum);
-    float sum = 0.0F;
-    for (int offset = lane; offset < squareSize; offset += 32) {
-      sum += expf(at(offset) - maximum);
-    }
-    const float normalizer = maximum + logf(warpSum(sum));
-    for (int offset = lane; offset < squareSize; offset += 32) {
-      at(offset) -= normalizer;
+__device__ __forceinline__ float warpSum(const Warp& warp, const float value) {
+  return cg::reduce(warp, value, cg::plus<float>());
+}
+
+//! Log-sum-exp of the @p count values produced by @p value, reduced across @p warp.
+template <typename Value>
+__device__ __forceinline__ float warpLogSumExp(const Warp& warp, const int count, const Value& value) {
+  const int lane    = static_cast<int>(warp.thread_rank());
+  float     maximum = -cuda::std::numeric_limits<float>::infinity();
+  for (int offset = lane; offset < count; offset += kWarpSize) {
+    maximum = cuda::std::fmax(maximum, value(offset));
+  }
+  maximum   = warpMax(warp, maximum);
+  float sum = 0.0F;
+  for (int offset = lane; offset < count; offset += kWarpSize) {
+    sum += cuda::std::exp(value(offset) - maximum);
+  }
+  return maximum + cuda::std::log(warpSum(warp, sum));
+}
+
+//! Stores in @p potential the log-sum-exp of each row (or column) of the log transport plan
+//! logKernel - rowPotential - columnPotential, given the other axis's @p opposite potentials. One warp per line.
+template <bool Rows>
+__device__ __forceinline__ void updatePotentials(const float* logKernel,
+                                                 const int    squareSize,
+                                                 const float* opposite,
+                                                 float*       potential) {
+  const Warp warp = thisWarp();
+  for (int line = static_cast<int>(warp.meta_group_rank()); line < squareSize; line += kWarps) {
+    const float normalizer = warpLogSumExp(warp, squareSize, [&](const int offset) {
+      return (Rows ? logKernel[line * kSharedStride + offset] : logKernel[offset * kSharedStride + line]) -
+             opposite[offset];
+    });
+    if (warp.thread_rank() == 0) {
+      potential[line] = normalizer;
     }
   }
 }
 
 //! Block-wide AAP similarity of one ordered pair. Every thread must call this; the result is valid in all threads.
+//! Fixed-iteration log-domain Sinkhorn stores only the log kernel score / temperature; the log transport plan stays
+//! implicit as logKernel[row][column] - rowPotential[row] - columnPotential[column]. Barriers are __syncthreads()
+//! rather than cg::thread_block::sync(), which added 8 registers to this kernel with CUDA 13.2.
 __device__ float aapPairSimilarity(const AapDeviceView& view,
                                    const int            source,
                                    const int            candidate,
                                    const float          temperature,
                                    const int            iterations,
-                                   float*               affinity,
-                                   float*               transport,
+                                   float*               logKernel,
+                                   float*               potentials,
                                    float*               partials) {
-  const int leftStart      = static_cast<int>(view.moleculeAtomOffsets[source]);
-  const int rightStart     = static_cast<int>(view.moleculeAtomOffsets[candidate]);
-  const int leftCount      = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
-  const int candidateAtoms = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
-  const int squareSize     = max(leftCount, candidateAtoms);
+  const auto block           = cg::this_thread_block();
+  const Warp warp            = thisWarp();
+  const int  thread          = static_cast<int>(block.thread_rank());
+  const int  leftStart       = static_cast<int>(view.moleculeAtomOffsets[source]);
+  const int  rightStart      = static_cast<int>(view.moleculeAtomOffsets[candidate]);
+  const int  leftCount       = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
+  const int  candidateAtoms  = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
+  const int  squareSize      = max(leftCount, candidateAtoms);
+  float*     rowPotential    = potentials;
+  float*     columnPotential = potentials + kMaxAtoms;
 
-  for (int linear = static_cast<int>(threadIdx.x); linear < squareSize * squareSize; linear += kThreads) {
+  for (int linear = thread; linear < squareSize * squareSize; linear += kThreads) {
     const int row    = linear / squareSize;
     const int column = linear % squareSize;
     float     score  = 0.0F;
@@ -503,32 +532,35 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
         max(view.atomPathLengths[leftStart + row], view.atomPathLengths[rightStart + column]);
       score = static_cast<float>(overlap + 1) / static_cast<float>(2 * largestPathCount - overlap + 1);
     }
-    affinity[row * kSharedStride + column]  = score;
-    transport[row * kSharedStride + column] = score / temperature;
+    logKernel[row * kSharedStride + column] = score / temperature;
+  }
+  for (int line = thread; line < squareSize; line += kThreads) {
+    columnPotential[line] = 0.0F;
   }
   __syncthreads();
 
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    normalizeLines<true>(transport, squareSize);
+    updatePotentials<true>(logKernel, squareSize, columnPotential, rowPotential);
     __syncthreads();
-    normalizeLines<false>(transport, squareSize);
+    updatePotentials<false>(logKernel, squareSize, rowPotential, columnPotential);
     __syncthreads();
   }
 
   float matched = 0.0F;
-  for (int linear = static_cast<int>(threadIdx.x); linear < leftCount * candidateAtoms; linear += kThreads) {
-    const int row    = linear / candidateAtoms;
-    const int column = linear % candidateAtoms;
-    matched += expf(transport[row * kSharedStride + column]) * affinity[row * kSharedStride + column];
+  for (int linear = thread; linear < leftCount * candidateAtoms; linear += kThreads) {
+    const int   row      = linear / candidateAtoms;
+    const int   column   = linear % candidateAtoms;
+    const float logValue = logKernel[row * kSharedStride + column];
+    matched += cuda::std::exp(logValue - rowPotential[row] - columnPotential[column]) * (logValue * temperature);
   }
-  matched = warpSum(matched);
-  if (threadIdx.x % 32 == 0) {
-    partials[threadIdx.x / 32] = matched;
+  const float warpTotal = warpSum(warp, matched);
+  if (warp.thread_rank() == 0) {
+    partials[warp.meta_group_rank()] = warpTotal;
   }
   __syncthreads();
   float total = 0.0F;
-  for (int warp = 0; warp < kThreads / 32; ++warp) {
-    total += partials[warp];
+  for (int index = 0; index < kWarps; ++index) {
+    total += partials[index];
   }
   // The next pair overwrites the shared buffers read above.
   __syncthreads();
@@ -545,11 +577,12 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const float         temperature,
                                   const int           iterations,
                                   const Op            op) {
-  __shared__ float affinity[kMaxAtoms * kSharedStride];
-  __shared__ float transport[kMaxAtoms * kSharedStride];
-  __shared__ float partials[kThreads / 32];
+  __shared__ float logKernel[kMaxAtoms * kSharedStride];
+  __shared__ float potentials[2 * kMaxAtoms];
+  __shared__ float partials[kWarps];
 
-  const int count = *candidateCount;
+  const bool leader = cg::this_thread_block().thread_rank() == 0;
+  const int  count  = *candidateCount;
   for (int position = static_cast<int>(blockIdx.x); position < count; position += static_cast<int>(gridDim.x)) {
     const int candidate = candidates[position];
     auto      state     = op.start(candidate);
@@ -559,15 +592,16 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
         continue;
       }
       // Identical descriptors score exactly 1 regardless of Sinkhorn convergence.
-      const float distance =
-        view.groups[candidate] == view.groups[source] ?
-          0.0F :
-          1.0F - aapPairSimilarity(view, source, candidate, temperature, iterations, affinity, transport, partials);
-      if (threadIdx.x == 0) {
+      float distance = 0.0F;
+      if (view.groups[candidate] != view.groups[source]) {
+        distance =
+          1.0F - aapPairSimilarity(view, source, candidate, temperature, iterations, logKernel, potentials, partials);
+      }
+      if (leader) {
         op.visit(state, ordinal, source == candidate, distance);
       }
     }
-    if (threadIdx.x == 0) {
+    if (leader) {
       op.finish(candidate, state);
     }
   }
