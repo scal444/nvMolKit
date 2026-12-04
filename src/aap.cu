@@ -31,9 +31,10 @@
 namespace nvMolKit {
 namespace {
 
-// TODO: Support molecules with more than 64 atoms.
-constexpr int           kMaxAtoms        = 64;
-constexpr int           kSharedStride    = kMaxAtoms + 1;
+constexpr int           kMaxAtoms        = 128;
+//! Pairs up to this many atoms keep their transport plan in shared memory; larger pairs use global scratch.
+constexpr int           kSharedAtoms     = 64;
+constexpr int           kSharedStride    = kSharedAtoms + 1;
 constexpr int           kThreads         = 256;
 constexpr std::uint64_t kFnvOffset       = 1469598103934665603ULL;
 constexpr std::uint64_t kFnvPrime        = 1099511628211ULL;
@@ -459,7 +460,136 @@ template <bool Rows> __device__ void normalizeLines(float* transport, const int 
   }
 }
 
+//! Path-histogram affinity of one atom pair; zero for padding or incompatible atoms.
+__device__ __forceinline__ float atomPairScore(const AapDeviceView& view,
+                                               const int            leftStart,
+                                               const int            rightStart,
+                                               const int            leftCount,
+                                               const int            candidateAtoms,
+                                               const int            row,
+                                               const int            column) {
+  if (row >= leftCount || column >= candidateAtoms ||
+      view.atomNumbers[leftStart + row] != view.atomNumbers[rightStart + column] ||
+      view.aromatic[leftStart + row] != view.aromatic[rightStart + column]) {
+    return 0.0F;
+  }
+  std::int64_t leftPosition  = view.atomBinOffsets[leftStart + row];
+  const auto   leftEnd       = view.atomBinOffsets[leftStart + row + 1];
+  std::int64_t rightPosition = view.atomBinOffsets[rightStart + column];
+  const auto   rightEnd      = view.atomBinOffsets[rightStart + column + 1];
+  std::int64_t overlap       = 0;
+  while (leftPosition < leftEnd && rightPosition < rightEnd) {
+    const auto leftBin  = view.binIds[leftPosition];
+    const auto rightBin = view.binIds[rightPosition];
+    if (leftBin == rightBin) {
+      overlap += min(view.binCounts[leftPosition], view.binCounts[rightPosition]);
+      ++leftPosition;
+      ++rightPosition;
+    } else if (leftBin < rightBin) {
+      ++leftPosition;
+    } else {
+      ++rightPosition;
+    }
+  }
+  const auto largestPathCount = max(view.atomPathLengths[leftStart + row], view.atomPathLengths[rightStart + column]);
+  return static_cast<float>(overlap + 1) / static_cast<float>(2 * largestPathCount - overlap + 1);
+}
+
+//! Reduces each thread's share of the matched mass to the pair similarity, valid in all threads.
+__device__ __forceinline__ float blockSimilarity(float matched, const int leftCount, float* partials) {
+  matched = warpSum(matched);
+  if (threadIdx.x % 32 == 0) {
+    partials[threadIdx.x / 32] = matched;
+  }
+  __syncthreads();
+  float total = 0.0F;
+  for (int warp = 0; warp < kThreads / 32; ++warp) {
+    total += partials[warp];
+  }
+  // The next pair overwrites the shared buffers read above.
+  __syncthreads();
+  return total / (2.0F * static_cast<float>(leftCount) - total + 1e-10F);
+}
+
+//! Log-sum-exp of the @p count values produced by @p value, reduced across one warp.
+template <typename Value> __device__ __forceinline__ float warpLogSumExp(const int count, const Value& value) {
+  const int lane    = static_cast<int>(threadIdx.x) % 32;
+  float     maximum = -INFINITY;
+  for (int offset = lane; offset < count; offset += 32) {
+    maximum = fmaxf(maximum, value(offset));
+  }
+  maximum   = warpMax(maximum);
+  float sum = 0.0F;
+  for (int offset = lane; offset < count; offset += 32) {
+    sum += expf(value(offset) - maximum);
+  }
+  return maximum + logf(warpSum(sum));
+}
+
+//! Sinkhorn for pairs larger than kSharedAtoms, whose plan does not fit shared memory on every supported GPU. The
+//! affinity matrix goes to this block's global scratch and the log transport plan stays implicit as
+//! affinity / temperature - rowPotential[row] - columnPotential[column]: each normalization of the shared path
+//! subtracts one value per line, so only the accumulated per-line totals are stored.
+__device__ float largePairSimilarity(const AapDeviceView& view,
+                                     const int            leftStart,
+                                     const int            rightStart,
+                                     const int            leftCount,
+                                     const int            candidateAtoms,
+                                     const float          temperature,
+                                     const int            iterations,
+                                     float*               affinity,
+                                     float*               potentials,
+                                     float*               partials) {
+  constexpr int kWarps          = kThreads / 32;
+  const int     squareSize      = max(leftCount, candidateAtoms);
+  float*        rowPotential    = potentials;
+  float*        columnPotential = potentials + kMaxAtoms;
+
+  for (int linear = static_cast<int>(threadIdx.x); linear < squareSize * squareSize; linear += kThreads) {
+    affinity[linear] =
+      atomPairScore(view, leftStart, rightStart, leftCount, candidateAtoms, linear / squareSize, linear % squareSize);
+  }
+  for (int line = static_cast<int>(threadIdx.x); line < squareSize; line += kThreads) {
+    columnPotential[line] = 0.0F;
+  }
+  __syncthreads();
+
+  for (int iteration = 0; iteration < iterations; ++iteration) {
+    for (int row = static_cast<int>(threadIdx.x) / 32; row < squareSize; row += kWarps) {
+      const float normalizer = warpLogSumExp(squareSize, [&](const int column) {
+        return affinity[row * squareSize + column] / temperature - columnPotential[column];
+      });
+      if (threadIdx.x % 32 == 0) {
+        rowPotential[row] = normalizer;
+      }
+    }
+    __syncthreads();
+    // Warp-per-column keeps the reduction order of the shared path; columns are strided in scratch, but L1 holds it.
+    for (int column = static_cast<int>(threadIdx.x) / 32; column < squareSize; column += kWarps) {
+      const float normalizer = warpLogSumExp(squareSize, [&](const int row) {
+        return affinity[row * squareSize + column] / temperature - rowPotential[row];
+      });
+      if (threadIdx.x % 32 == 0) {
+        columnPotential[column] = normalizer;
+      }
+    }
+    __syncthreads();
+  }
+
+  float matched = 0.0F;
+  for (int linear = static_cast<int>(threadIdx.x); linear < leftCount * candidateAtoms; linear += kThreads) {
+    const int   row   = linear / candidateAtoms;
+    const int   col   = linear % candidateAtoms;
+    const float score = affinity[row * squareSize + col];
+    matched += expf(score / temperature - rowPotential[row] - columnPotential[col]) * score;
+  }
+  return blockSimilarity(matched, leftCount, partials);
+}
+
 //! Block-wide AAP similarity of one ordered pair. Every thread must call this; the result is valid in all threads.
+//! Only the LargePairs instantiation carries the large-pair path, so batches without large molecules keep the
+//! register footprint and occupancy of the shared-memory path.
+template <bool LargePairs>
 __device__ float aapPairSimilarity(const AapDeviceView& view,
                                    const int            source,
                                    const int            candidate,
@@ -467,42 +597,32 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
                                    const int            iterations,
                                    float*               affinity,
                                    float*               transport,
-                                   float*               partials) {
+                                   float*               partials,
+                                   float*               largeAffinity) {
   const int leftStart      = static_cast<int>(view.moleculeAtomOffsets[source]);
   const int rightStart     = static_cast<int>(view.moleculeAtomOffsets[candidate]);
   const int leftCount      = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
   const int candidateAtoms = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
   const int squareSize     = max(leftCount, candidateAtoms);
+  if constexpr (LargePairs) {
+    if (squareSize > kSharedAtoms) {
+      return largePairSimilarity(view,
+                                 leftStart,
+                                 rightStart,
+                                 leftCount,
+                                 candidateAtoms,
+                                 temperature,
+                                 iterations,
+                                 largeAffinity,
+                                 transport,
+                                 partials);
+    }
+  }
 
   for (int linear = static_cast<int>(threadIdx.x); linear < squareSize * squareSize; linear += kThreads) {
-    const int row    = linear / squareSize;
-    const int column = linear % squareSize;
-    float     score  = 0.0F;
-    if (row < leftCount && column < candidateAtoms &&
-        view.atomNumbers[leftStart + row] == view.atomNumbers[rightStart + column] &&
-        view.aromatic[leftStart + row] == view.aromatic[rightStart + column]) {
-      std::int64_t leftPosition  = view.atomBinOffsets[leftStart + row];
-      const auto   leftEnd       = view.atomBinOffsets[leftStart + row + 1];
-      std::int64_t rightPosition = view.atomBinOffsets[rightStart + column];
-      const auto   rightEnd      = view.atomBinOffsets[rightStart + column + 1];
-      std::int64_t overlap       = 0;
-      while (leftPosition < leftEnd && rightPosition < rightEnd) {
-        const auto leftBin  = view.binIds[leftPosition];
-        const auto rightBin = view.binIds[rightPosition];
-        if (leftBin == rightBin) {
-          overlap += min(view.binCounts[leftPosition], view.binCounts[rightPosition]);
-          ++leftPosition;
-          ++rightPosition;
-        } else if (leftBin < rightBin) {
-          ++leftPosition;
-        } else {
-          ++rightPosition;
-        }
-      }
-      const auto largestPathCount =
-        max(view.atomPathLengths[leftStart + row], view.atomPathLengths[rightStart + column]);
-      score = static_cast<float>(overlap + 1) / static_cast<float>(2 * largestPathCount - overlap + 1);
-    }
+    const int   row    = linear / squareSize;
+    const int   column = linear % squareSize;
+    const float score  = atomPairScore(view, leftStart, rightStart, leftCount, candidateAtoms, row, column);
     affinity[row * kSharedStride + column]  = score;
     transport[row * kSharedStride + column] = score / temperature;
   }
@@ -521,21 +641,10 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
     const int column = linear % candidateAtoms;
     matched += expf(transport[row * kSharedStride + column]) * affinity[row * kSharedStride + column];
   }
-  matched = warpSum(matched);
-  if (threadIdx.x % 32 == 0) {
-    partials[threadIdx.x / 32] = matched;
-  }
-  __syncthreads();
-  float total = 0.0F;
-  for (int warp = 0; warp < kThreads / 32; ++warp) {
-    total += partials[warp];
-  }
-  // The next pair overwrites the shared buffers read above.
-  __syncthreads();
-  return total / (2.0F * static_cast<float>(leftCount) - total + 1e-10F);
+  return blockSimilarity(matched, leftCount, partials);
 }
 
-template <typename Op>
+template <bool LargePairs, typename Op>
 __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int*          candidates,
                                   const int*          candidateCount,
@@ -544,10 +653,13 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int           numItems,
                                   const float         temperature,
                                   const int           iterations,
+                                  float*              largeAffinityScratch,
                                   const Op            op) {
-  __shared__ float affinity[kMaxAtoms * kSharedStride];
-  __shared__ float transport[kMaxAtoms * kSharedStride];
+  static_assert(kSharedAtoms * kSharedStride >= 2 * kMaxAtoms, "large pairs keep their potentials in transport");
+  __shared__ float affinity[kSharedAtoms * kSharedStride];
+  __shared__ float transport[kSharedAtoms * kSharedStride];
   __shared__ float partials[kThreads / 32];
+  float* const     largeAffinity = LargePairs ? largeAffinityScratch + blockIdx.x * kMaxAtoms * kMaxAtoms : nullptr;
 
   const int count = *candidateCount;
   for (int position = static_cast<int>(blockIdx.x); position < count; position += static_cast<int>(gridDim.x)) {
@@ -559,10 +671,17 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
         continue;
       }
       // Identical descriptors score exactly 1 regardless of Sinkhorn convergence.
-      const float distance =
-        view.groups[candidate] == view.groups[source] ?
-          0.0F :
-          1.0F - aapPairSimilarity(view, source, candidate, temperature, iterations, affinity, transport, partials);
+      const float distance = view.groups[candidate] == view.groups[source] ?
+                               0.0F :
+                               1.0F - aapPairSimilarity<LargePairs>(view,
+                                                                    source,
+                                                                    candidate,
+                                                                    temperature,
+                                                                    iterations,
+                                                                    affinity,
+                                                                    transport,
+                                                                    partials,
+                                                                    largeAffinity);
       if (threadIdx.x == 0) {
         op.visit(state, ordinal, source == candidate, distance);
       }
@@ -589,6 +708,15 @@ class AapDistanceProvider {
     cudaCheckError(cudaGetDevice(&device));
     cudaCheckError(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device));
     gridSize_ = std::max(1, std::min(numItems_, numSms * kBlocksPerSm));
+
+    const auto& offsets = hostDescriptors_.moleculeAtomOffsets;
+    for (std::size_t molecule = 0; molecule + 1 < offsets.size(); ++molecule) {
+      if (offsets[molecule + 1] - offsets[molecule] > kSharedAtoms) {
+        largeAffinity_.setStream(stream);
+        largeAffinity_.resize(static_cast<std::size_t>(gridSize_) * kMaxAtoms * kMaxAtoms);
+        break;
+      }
+    }
   }
 
   int size() const { return numItems_; }
@@ -615,29 +743,39 @@ class AapDistanceProvider {
                              descriptors_.binIds.data(),
                              descriptors_.binCounts.data(),
                              groups_.data()};
-    aapDistanceKernel<<<gridSize_, kThreads, 0, stream>>>(view,
-                                                          candidates_.data(),
-                                                          candidateCount_.data(),
-                                                          sources,
-                                                          numSources,
-                                                          numItems_,
-                                                          options_.sinkhornTemperature,
-                                                          options_.sinkhornIterations,
-                                                          op);
+    const auto          launch = [&](const auto kernel) {
+      kernel<<<gridSize_, kThreads, 0, stream>>>(view,
+                                                 candidates_.data(),
+                                                 candidateCount_.data(),
+                                                 sources,
+                                                 numSources,
+                                                 numItems_,
+                                                 options_.sinkhornTemperature,
+                                                 options_.sinkhornIterations,
+                                                 largeAffinity_.data(),
+                                                 op);
+    };
+    if (largeAffinity_.size() > 0) {
+      launch(aapDistanceKernel<true, Op>);
+    } else {
+      launch(aapDistanceKernel<false, Op>);
+    }
     cudaCheckError(cudaGetLastError());
   }
 
  private:
   static constexpr int kBlocksPerSm = 4;
 
-  AapOptions             options_;
-  int                    numItems_;
-  AapHostDescriptors     hostDescriptors_;
-  AapDeviceDescriptors   descriptors_;
-  AsyncDeviceVector<int> groups_;
-  AsyncDeviceVector<int> candidates_;
-  AsyncDevicePtr<int>    candidateCount_;
-  int                    gridSize_ = 1;
+  AapOptions               options_;
+  int                      numItems_;
+  AapHostDescriptors       hostDescriptors_;
+  AapDeviceDescriptors     descriptors_;
+  AsyncDeviceVector<int>   groups_;
+  AsyncDeviceVector<int>   candidates_;
+  AsyncDevicePtr<int>      candidateCount_;
+  //! Per-block affinity scratch for pairs above kSharedAtoms; empty when no molecule needs it.
+  AsyncDeviceVector<float> largeAffinity_;
+  int                      gridSize_ = 1;
 };
 
 //! Stores one candidate's similarity to the source.

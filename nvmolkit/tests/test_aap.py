@@ -163,29 +163,35 @@ def test_aap_clustering_rejects_invalid_thresholds(threshold):
 def test_aap_reports_every_invalid_molecule_by_reason():
     molecule = _mol("CCO")
     empty = Chem.RWMol().GetMol()
-    oversized = _mol("C" * 65)
+    oversized = _mol("C" * 129)
     unsupported = Chem.RWMol()
     unsupported.AddAtom(Chem.Atom(6))
     unsupported.AddAtom(Chem.Atom(6))
     unsupported.AddBond(0, 1, Chem.BondType.UNSPECIFIED)
     molecules = [molecule, None, empty, oversized, unsupported.GetMol(), None, molecule]
 
-    with pytest.raises(ValueError, match="more than 64 atoms at indices \\[3\\]") as caught:
+    with pytest.raises(ValueError, match="more than 128 atoms at indices \\[3\\]") as caught:
         fused_dise(molecules, cutoff=0.5, metric=AAPMetric())
 
     assert caught.value.args[1] == {"none": [1, 5], "empty": [2], "too_many_atoms": [3], "unsupported_bond": [4]}
     with pytest.raises(ValueError, match="empty molecules"):
         aap_similarity(empty, molecule)
-    with pytest.raises(ValueError, match="more than 64 atoms"):
+    with pytest.raises(ValueError, match="more than 128 atoms"):
         aap_similarity(oversized, oversized)
     with pytest.raises(ValueError, match="bonds other than single, double, triple, or aromatic"):
         aap_similarity(unsupported.GetMol(), molecule)
 
 
-def test_aap_supports_the_64_atom_boundary():
-    molecule = _mol("C" * 64)
+def test_aap_scores_pairs_up_to_the_128_atom_boundary():
+    largest = _mol("C" * 128)
+    near_identical = _mol("C" * 127 + "O")
+    half = _mol("C" * 64)
 
-    assert _cluster_ids([molecule]) == [0]
+    close = aap_similarity(largest, near_identical)
+    distant = aap_similarity(largest, half)
+    assert 0.0 < distant < close < 1.0
+    assert 0.0 < aap_similarity(half, largest) < 1.0
+    assert _cluster_ids([largest, near_identical, half], similarity_threshold=0.9) == [0, 0, 1]
 
 
 def test_aap_clustering_handles_empty_singleton_and_generator_inputs():
