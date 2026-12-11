@@ -624,7 +624,7 @@ def _build_parser():
         action="store_true",
         help="Sort larger priority values first inside timed DISE runs",
     )
-    parser.add_argument("--max_atoms", type=int, default=64, help="Maximum atoms retained, at most 64")
+    parser.add_argument("--max_atoms", type=int, default=64, help="Maximum atoms retained, at most 128")
     parser.add_argument("--max_path_length", type=int, default=7)
     parser.add_argument("--histogram_bins", type=int, default=2048)
     parser.add_argument("--sinkhorn_iterations", type=int, default=8)
@@ -679,8 +679,8 @@ def main():
     if args.sample_pool_size is not None and args.sample_pool_size < required_count:
         print(f"Error: --sample-pool-size must be at least {required_count}", file=sys.stderr)
         sys.exit(1)
-    if not 1 <= args.max_atoms <= 64:
-        print("Error: --max_atoms must be between 1 and 64", file=sys.stderr)
+    if not 1 <= args.max_atoms <= 128:
+        print("Error: --max_atoms must be between 1 and 128", file=sys.stderr)
         sys.exit(1)
     if not 0.0 <= args.threshold <= 1.0:
         print("Error: --threshold must be between 0 and 1", file=sys.stderr)

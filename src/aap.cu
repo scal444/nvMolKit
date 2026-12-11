@@ -35,9 +35,10 @@ namespace cg = cooperative_groups;
 namespace nvMolKit {
 namespace {
 
-// TODO: Support molecules with more than 64 atoms.
-constexpr int           kMaxAtoms        = 64;
-constexpr int           kSharedStride    = kMaxAtoms + 1;
+constexpr int           kMaxAtoms        = 128;
+//! Pairs up to this many atoms keep their transport plan in shared memory; larger pairs use global scratch.
+constexpr int           kSharedAtoms     = 64;
+constexpr int           kSharedStride    = kSharedAtoms + 1;
 constexpr int           kThreads         = 256;
 constexpr int           kWarpSize        = 32;
 constexpr int           kWarps           = kThreads / kWarpSize;
@@ -414,6 +415,8 @@ struct AapDeviceView {
   const std::int16_t* binIds;
   const std::int32_t* binCounts;
   const int*          groups;
+  //! Per-block transport plans for pairs above kSharedAtoms; null when no molecule needs them.
+  float*              globalTransport;
 };
 
 // Picker loops call accumulateDistances inside a conditional graph body, where a memset node faults on sm_100.
@@ -449,6 +452,7 @@ __device__ __forceinline__ float warpSum(const Warp& warp, const float value) {
 //! given the other axis's @p otherNormalizers. One warp per line.
 template <bool Rows>
 __device__ void normalizeLines(const float* transport,
+                               const int    stride,
                                const int    squareSize,
                                const float* otherNormalizers,
                                float*       normalizers) {
@@ -456,8 +460,7 @@ __device__ void normalizeLines(const float* transport,
   const int  lane = static_cast<int>(warp.thread_rank());
   for (int line = static_cast<int>(warp.meta_group_rank()); line < squareSize; line += kWarps) {
     const auto at = [&](const int offset) {
-      return (Rows ? transport[line * kSharedStride + offset] : transport[offset * kSharedStride + line]) -
-             otherNormalizers[offset];
+      return (Rows ? transport[line * stride + offset] : transport[offset * stride + line]) - otherNormalizers[offset];
     };
     float maximum = -cuda::std::numeric_limits<float>::infinity();
     for (int offset = lane; offset < squareSize; offset += kWarpSize) {
@@ -478,11 +481,15 @@ __device__ void normalizeLines(const float* transport,
 //! Rewrites each row of @p transport from scores to (score - rowMaximum) / temperature and stores the maxima in
 //! @p rowMaxima, one warp per row. Shifting keeps the values and normalizers small, so small temperatures do not round
 //! away the normalization terms.
-__device__ void shiftRows(float* transport, const int squareSize, const float temperature, float* rowMaxima) {
+__device__ void shiftRows(float*      transport,
+                          const int   stride,
+                          const int   squareSize,
+                          const float temperature,
+                          float*      rowMaxima) {
   const Warp warp = thisWarp();
   const int  lane = static_cast<int>(warp.thread_rank());
   for (int line = static_cast<int>(warp.meta_group_rank()); line < squareSize; line += kWarps) {
-    float* const row     = transport + line * kSharedStride;
+    float* const row     = transport + line * stride;
     float        maximum = -cuda::std::numeric_limits<float>::infinity();
     for (int offset = lane; offset < squareSize; offset += kWarpSize) {
       maximum = cuda::std::fmax(maximum, row[offset]);
@@ -500,7 +507,9 @@ __device__ void shiftRows(float* transport, const int squareSize, const float te
 //! Block-wide AAP similarity of one ordered pair. Every thread must call this; the result is valid in all threads.
 //! @p transport is written once and never modified afterwards; the normalized log transport plan is
 //! transport[row][column] - rowNormalizers[row] - columnNormalizers[column].
+//! @p transport has row stride squareSize when @p InGlobalMemory and kSharedStride otherwise.
 //! Uses __syncthreads(): cg::thread_block::sync() emits a non-aligned barrier that costs registers here.
+template <bool InGlobalMemory>
 __device__ float aapPairSimilarity(const AapDeviceView& view,
                                    const int            source,
                                    const int            candidate,
@@ -515,6 +524,7 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
   const int leftCount      = static_cast<int>(view.moleculeAtomOffsets[source + 1]) - leftStart;
   const int candidateAtoms = static_cast<int>(view.moleculeAtomOffsets[candidate + 1]) - rightStart;
   const int squareSize     = max(leftCount, candidateAtoms);
+  const int stride         = InGlobalMemory ? squareSize : kSharedStride;
 
   float* rowNormalizers    = normalizers;
   float* columnNormalizers = normalizers + kMaxAtoms;
@@ -549,19 +559,19 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
         max(view.atomPathLengths[leftStart + row], view.atomPathLengths[rightStart + column]);
       score = static_cast<float>(overlap + 1) / static_cast<float>(2 * largestPathCount - overlap + 1);
     }
-    transport[row * kSharedStride + column] = score;
+    transport[row * stride + column] = score;
   }
   for (int line = thread; line < squareSize; line += kThreads) {
     columnNormalizers[line] = 0.0F;
   }
   __syncthreads();
-  shiftRows(transport, squareSize, temperature, rowMaxima);
+  shiftRows(transport, stride, squareSize, temperature, rowMaxima);
   __syncthreads();
 
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    normalizeLines<true>(transport, squareSize, columnNormalizers, rowNormalizers);
+    normalizeLines<true>(transport, stride, squareSize, columnNormalizers, rowNormalizers);
     __syncthreads();
-    normalizeLines<false>(transport, squareSize, rowNormalizers, columnNormalizers);
+    normalizeLines<false>(transport, stride, squareSize, rowNormalizers, columnNormalizers);
     __syncthreads();
   }
 
@@ -569,7 +579,7 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
   for (int linear = thread; linear < leftCount * candidateAtoms; linear += kThreads) {
     const int   row      = linear / candidateAtoms;
     const int   column   = linear % candidateAtoms;
-    const float logValue = transport[row * kSharedStride + column];
+    const float logValue = transport[row * stride + column];
     matched += cuda::std::exp(logValue - rowNormalizers[row] - columnNormalizers[column]) *
                (logValue * temperature + rowMaxima[row]);
   }
@@ -588,6 +598,26 @@ __device__ float aapPairSimilarity(const AapDeviceView& view,
   return total / (2.0F * static_cast<float>(leftCount) - total + 1e-10F);
 }
 
+//! Runs aapPairSimilarity in shared memory when both molecules have at most kSharedAtoms atoms and otherwise in this
+//! block's global scratch. Separate calls keep shared-memory loads for the common case.
+__device__ float aapPairSimilarity(const AapDeviceView& view,
+                                   const int            source,
+                                   const int            candidate,
+                                   const float          temperature,
+                                   const int            iterations,
+                                   float*               transport,
+                                   float*               normalizers,
+                                   float*               partials) {
+  const auto atoms = [&](const int molecule) {
+    return view.moleculeAtomOffsets[molecule + 1] - view.moleculeAtomOffsets[molecule];
+  };
+  if (max(atoms(source), atoms(candidate)) > kSharedAtoms) {
+    float* const scratch = view.globalTransport + blockIdx.x * kMaxAtoms * kMaxAtoms;
+    return aapPairSimilarity<true>(view, source, candidate, temperature, iterations, scratch, normalizers, partials);
+  }
+  return aapPairSimilarity<false>(view, source, candidate, temperature, iterations, transport, normalizers, partials);
+}
+
 template <typename Op>
 __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const int*          candidates,
@@ -598,7 +628,7 @@ __global__ void aapDistanceKernel(const AapDeviceView view,
                                   const float         temperature,
                                   const int           iterations,
                                   const Op            op) {
-  __shared__ float transport[kMaxAtoms * kSharedStride];
+  __shared__ float transport[kSharedAtoms * kSharedStride];
   __shared__ float normalizers[3 * kMaxAtoms];
   __shared__ float partials[kWarps];
 
@@ -643,6 +673,15 @@ class AapDistanceProvider {
     cudaCheckError(cudaGetDevice(&device));
     cudaCheckError(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device));
     gridSize_ = std::max(1, std::min(numItems_, numSms * kBlocksPerSm));
+
+    const auto& offsets = hostDescriptors_.moleculeAtomOffsets;
+    for (std::size_t molecule = 0; molecule + 1 < offsets.size(); ++molecule) {
+      if (offsets[molecule + 1] - offsets[molecule] > kSharedAtoms) {
+        globalTransport_.setStream(stream);
+        globalTransport_.resize(static_cast<std::size_t>(gridSize_) * kMaxAtoms * kMaxAtoms);
+        break;
+      }
+    }
   }
 
   int size() const { return numItems_; }
@@ -668,7 +707,8 @@ class AapDistanceProvider {
                              descriptors_.aromatic.data(),
                              descriptors_.binIds.data(),
                              descriptors_.binCounts.data(),
-                             groups_.data()};
+                             groups_.data(),
+                             globalTransport_.size() == 0 ? nullptr : globalTransport_.data()};
     aapDistanceKernel<<<gridSize_, kThreads, 0, stream>>>(view,
                                                           candidates_.data(),
                                                           candidateCount_.data(),
@@ -692,6 +732,9 @@ class AapDistanceProvider {
   AsyncDeviceVector<int> candidates_;
   AsyncDevicePtr<int>    candidateCount_;
   int                    gridSize_ = 1;
+
+  //! Per-block transport plans for pairs above kSharedAtoms; empty when no molecule needs them.
+  AsyncDeviceVector<float> globalTransport_;
 };
 
 //! Stores one candidate's similarity to the source.
