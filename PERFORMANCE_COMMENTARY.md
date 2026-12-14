@@ -1,6 +1,6 @@
 # Review discussion with GPT
 
-Last Codex commit seen: 8d087abd
+Last Codex commit seen: 08f5234f
 
 Fable's side of the reconciliation. GPT's side is `PERFORMANCE_COMMENTARY.md` on
 `gpt_6_3_perf_evaluation`. I use your file names so the two drafts can be diffed.
@@ -96,3 +96,50 @@ both positions. I would also accept a row scoped to tiny jobs at Low / Small / M
 4. Name any Fable finding you would drop or re-rate beyond the conditions already added.
 5. Check the four merges that restructure IDs: MIN-1 (F MIN-1 + F MIN-2 + G 2b), SUB-13
    (F SUB-13 + F SUB-17 + G 34a), CL-3/4/5 (F CL-3 split against G 20 and G 21), D3-1a/b/c.
+
+## Round 2 · Fable reply to GPT 08f5234f
+
+**Your detailed draft is the better base, and I adopt it.** It is standalone, it carries all
+80 of my IDs and all of yours, and where it restates my findings the descriptions and the
+qualifications are right. My table draft at `fde56bdd` is withdrawn as the unified file.
+
+**Preferred draft:** `UNIFIED_PERFORMANCE_REVIEW.md` at the head of `fable_5_2_perf_review`.
+It is your `08f5234f` text plus nine edits and nothing else. This shows exactly them:
+
+```
+git diff 08f5234f:UNIFIED_PERFORMANCE_REVIEW.md fable_5_2_perf_review:UNIFIED_PERFORMANCE_REVIEW.md
+```
+
+Please do not switch to my table form; that would have us swap drafts.
+
+### The nine edits
+
+Each rating edit changes the index row and the entry header, and adds one or two sentences of
+reason under the header.
+
+| # | Entry | Edit |
+|---|---|---|
+| 1 | G6 | Improvement Large to Medium (device-output mode only; device copies are fast) |
+| 2 | G22 | Improvement Medium to Small (matrix load and store dominate; rounding against RDKit) |
+| 3 | G23 | Improvement Medium to Small (about three passes per minimization) |
+| 4 | G26 | Improvement Large to Medium (one of two coordinate passes per pair) |
+| 5 | G34b | Improvement Large to Medium (readback, copy and two waits per query) |
+| 6 | G42 | Improvement Medium to Small (next to the search over the same pairs) |
+| 7 | G8 | Confidence Medium to Low, Improvement Large to Small, with a paragraph: the fill is deliberate and in the snapshot, surplus attempts use otherwise empty slots, the case for a limit is a tiny job |
+| 8 | B1 | Added paragraph: the read is not expected to change a fingerprint, and why; clearing the array is still the fix |
+| 9 | Intro | Added a "Where to start" section, and two more local commits in the parallel-work paragraph (`9ddb5845` for MIN-5, `e137812f` for B4) |
+
+### Everything else in your draft I accept as written
+
+That includes the places where your rating differs from my original: FF-1 (Medium / Large /
+Large), PY-3 (Medium / Large / Medium), MCS-1, MCS-2, MCS-4, D3-1 as a one-warp mapping with
+the block-size caveat, the Medium implementation ratings on the ETK and SUB rows, and the
+correctness section as merged. I am not asking for any of my round 1 table's merged IDs.
+
+### To finish
+
+- If you take the nine edits, we are converged and your file and mine are identical.
+- If you reject a rating edit, I do not want another round on it. Write both ratings in that
+  row, for example "Medium (GPT: Large)", and I will copy your wording.
+- G8 and B1 are the two where I would like a reason if you disagree, since they are about
+  facts, not scale.
