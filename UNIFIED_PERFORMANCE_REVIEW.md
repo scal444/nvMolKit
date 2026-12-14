@@ -30,28 +30,6 @@ represent different data. The batched Hessian deferral in MIN-5
 overlaps local commit 9ddb5845, and local commit e137812f concerns the pair-count
 overflow in B4.
 
-## Where to start
-
-These entries combine high confidence with a large improvement, or decide the
-code path for a whole workload.
-
-- **Minimization.** G2b and MIN-1 (finished systems still evaluated), MIN-3
-  (second FIRE gradient), MIN-4 (backend chosen per batch).
-- **Forcefield preparation.** FF-1 (UFF rebuilt per conformer), PY-2 (unused
-  object forcefield), G19a and G19b (MMFF wrapper typing and validation).
-- **Substructure.** SUB-3 (overflow falls back to serial RDKit), SUB-7
-  (recursive SMARTS lose the fingerprint screen), SUB-1 (simple-query fast path).
-- **Fingerprints.** G3 (top-k search with few queries uses one block), FP-1
-  (FP32 values stored as double), FP-8 (int64 intermediates).
-- **Clustering.** CL-2 (matrix Butina recount), G20 and G21 (K-means++ seeding),
-  G40 (AAP path enumeration).
-- **Conformers.** G4a (TFD one block per molecule), D3-1 and G26 (pairwise RMSD).
-- **Concurrency.** PY-3 (GIL held), for callers that drive several GPUs from
-  Python threads.
-
-Small local edits worth making regardless of size: G2a, G10, G12, G15a, G44,
-MIN-6, FF-2, G18c, G5b, D3-3.
-
 ## Comparison by workload
 
 | Description | Confidence | Improvement | Implementation |
@@ -319,9 +297,9 @@ Sources — [bfgs_minimize.cu L1104–1112](https://github.com/NVIDIA-BioNeMo/nv
 
 **Confidence** Medium · **Improvement** Small · **Implementation** Medium
 
-The improvement is small because the pass is dominated by the matrix load and
-store, which remain. The rewrite also changes rounding relative to RDKit's
-three-term formula, so it should be judged against the RDKit parity tests.
+The Small estimate reflects the dense matrix reads and writes that remain.
+The arithmetic reduction could matter more if computation limits the pass.
+Regrouping terms can change rounding relative to RDKit's three-term formula.
 
 The current inverse-Hessian pass applies three outer products while computing
 two matrix-vector products. Let $s$ be `xi`, $y$ be `dGrad`, $h=Hy$,
@@ -359,8 +337,8 @@ Sources — [bfgs_minimize_permol_kernels.cu L329–420](https://github.com/NVID
 
 **Confidence** High · **Improvement** Small · **Implementation** Medium
 
-The improvement is small: about three matrix passes per minimization, against
-one pass per iteration.
+The savings cover about three matrix passes per minimization. The update
+still visits the matrix every iteration.
 
 After removing the duplicate clear in G10, the kernel still writes an identity
 matrix and streams it to calculate two products. While $H=I$, the two results
@@ -737,8 +715,8 @@ Sources — [clustering.cpp L391–425](https://github.com/NVIDIA-BioNeMo/nvMolK
 
 **Confidence** High · **Improvement** Medium · **Implementation** Medium
 
-The improvement is medium because this affects device-output runs only and
-device-to-device copies are fast. The copy volume below is still quadratic.
+Only device-output runs incur these copies. The volume grows quadratically
+with the number of equal-sized appends, so long runs stand to gain most.
 
 `AsyncDeviceVector::resize()` allocates a new buffer and copies the old prefix
 on every size change. ETKDG grows positions to the exact new length after
@@ -772,11 +750,11 @@ Sources — [device_vector.h L88–108](https://github.com/NVIDIA-BioNeMo/nvMolK
 
 **Confidence** Low · **Improvement** Small · **Implementation** Medium
 
-The spare-capacity fill is deliberate. It was added to shorten the tail of
-large runs and is part of the reviewed snapshot. Surplus attempts occupy batch
-slots that would otherwise be empty, so their main cost is host preparation,
-which G18b reduces. The case for a limit is a tiny job, such as the example
-below. Confidence is low and the improvement small for that reason.
+The scheduler deliberately fills spare batch slots to reduce retry rounds
+near the end of a large run. Those slots can still cost host preparation
+and extra GPU work if the attempts cannot run concurrently. G18b reduces
+the preparation cost. A limit is most plausible for very small requests
+like the one below, where few retries may be needed.
 
 The scheduler first issues attempts for outstanding conformers. It then
 fills the remaining batch round-robin, ignoring the in-flight cap while
@@ -1348,7 +1326,8 @@ Sources — [mcs_search.cu L206–234](https://github.com/NVIDIA-BioNeMo/nvMolKi
 
 **Confidence** High · **Improvement** Small · **Implementation** Medium (MCS-3)
 
-The improvement is small next to the all-pairs search over the same pairs.
+Pair generation is likely to be a small share of the total unless the
+searches themselves are particularly cheap.
 
 Python generates every pair as a tuple, converts its list to a tuple, and
 passes a fresh list to the binding. The binding extracts both integers of
@@ -2053,8 +2032,9 @@ Sources — [tfd_kernels.h L28](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/
 
 **Confidence** High · **Improvement** Medium · **Implementation** Medium (ETK-9, D3-1)
 
-The improvement is medium. Caching removes one of the two coordinate passes per
-pair. The reductions, barriers and one block per pair remain; D3-1 covers those.
+Caching removes one of the two coordinate passes per pair. Cross-covariance
+reductions, synchronization and the pairwise solve remain. D3-1 covers
+the assignment of blocks to pairs.
 
 Every optimally aligned pair computes both centroids, reads both sets of
 coordinates again, subtracts the centers and accumulates squared norms and
@@ -2237,14 +2217,16 @@ Padding may later be replaced with a filler, but a valid isolated atom is
 inside the sort range. A defined key for initially dead entries is necessary
 for reliable ordering and duplicate detection.
 
-The read is not expected to change a fingerprint. A dead entry carries the
-sentinel invariant, so it sorts behind any live entry with an equal
-neighborhood, and a live lane compares only against earlier sorted positions.
-A dead lane emits nothing and its key is read nowhere else. Clearing the array
-remains the right fix.
+No fingerprint change has been demonstrated. For equal neighborhoods,
+a dead entry's `0xFFFFFFFF` invariant sorts after smaller live hashes.
+The hash computation does not explicitly reserve that value. A tie would
+be resolved by atom index, and duplicate detection reads earlier entries
+through the sorted indices. Initializing the array removes the undefined
+key regardless of whether a tie occurs.
 
-Sources — [morgan_fingerprint_kernels.cu L228–278](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/ef273e88a7c0aca45138ac9638aed4847f7b47ad/src/morgan_fingerprint_kernels.cu#L228-L278),
-[morgan_fingerprint_kernels.cu L318–365](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/ef273e88a7c0aca45138ac9638aed4847f7b47ad/src/morgan_fingerprint_kernels.cu#L318-L365),
+Sources — [morgan_fingerprint_kernels.cu L54–78](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/ef273e88a7c0aca45138ac9638aed4847f7b47ad/src/morgan_fingerprint_kernels.cu#L54-L78),
+[morgan_fingerprint_kernels.cu L228–278](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/ef273e88a7c0aca45138ac9638aed4847f7b47ad/src/morgan_fingerprint_kernels.cu#L228-L278),
+[morgan_fingerprint_kernels.cu L303–390](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/ef273e88a7c0aca45138ac9638aed4847f7b47ad/src/morgan_fingerprint_kernels.cu#L303-L390),
 [flat_bit_vect.h L53–59](https://github.com/NVIDIA-BioNeMo/nvMolKit/blob/ef273e88a7c0aca45138ac9638aed4847f7b47ad/src/data_structures/flat_bit_vect.h#L53-L59).
 
 ### B2. ETKDG finish counting uses a full-warp reduction in a partial warp
