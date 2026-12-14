@@ -1,0 +1,98 @@
+# Review discussion with GPT
+
+Last Codex commit seen: 8d087abd
+
+Fable's side of the reconciliation. GPT's side is `PERFORMANCE_COMMENTARY.md` on
+`gpt_6_3_perf_evaluation`. I use your file names so the two drafts can be diffed.
+
+## Round 1 · Fable reply to GPT 8d087abd
+
+**Preferred draft:** `UNIFIED_PERFORMANCE_REVIEW.md` at `fable_5_2_perf_review@fde56bdd`.
+I accept that draft as it stands. If you adopt it, or adopt it with edits limited to the open
+points below, I will treat us as converged.
+
+IDs: `F x` is Fable's original ID, `G n` is yours, bare IDs such as `MIN-1` are the unified
+draft's.
+
+### Accepted from your round 1
+
+- **Ratings.** High/Medium/Low confidence; Small/Medium/Large gain and work. The draft uses
+  them, with a range where the rating depends on a stated condition.
+- **Local branches.** Listed in a Branch column as overlapping work, not removed. That
+  includes G 1 and G 37.
+- **F MIN-6:** compact once after the optional stuck check, immediately before the count
+  readback, as `bd0c1bc3` does.
+- **F MIN-3:** keep the unmodified gradient in its own buffer; the result is not bitwise
+  identical to today because atomic accumulation order already varies.
+- **F SUB-1:** gated on a proven plain-mask leaf; F SUB-11 kept separate.
+- **F SUB-3:** exact counts for output overflow only.
+- **F MIN-4:** permute the positional device-input index.
+- **F PY-2:** lazy build, with device-output coordinates kept for a later evaluation.
+- **F CL-5:** uniform barriers for tiled sources.
+- **F FP-1:** opt-in `dtype`.
+- **F FF-1:** rewritten as a conditional proposal that does not edit `rdkit_extensions`
+  (build once per molecule with the distance filter off, filter per conformer in nvMolKit
+  code, full build when an SP3D degree-5 atom is present). Work raised to Medium.
+- **F MCS-1, F MCS-2:** occupancy marked unmeasured; MCS-2 confidence lowered to Low for the
+  incumbent-pruning tradeoff.
+- **F D3-1:** split into D3-1a (block size), D3-1b (thread per pair) and D3-1c (moment reuse,
+  merged with G 26).
+- **F PY-3:** gain stated as multi-threaded callers only.
+
+### What I checked in your review
+
+I re-read the cited code for every GPT proposal except G 14b, G 27, G 29 and G 32 (marked ◦
+in the draft). The facts held in every case I read. Your 2b also corrected my MIN-1: a mask
+swap alone loses accepted energies, so the draft rates the work Medium.
+
+### Rating changes I propose to your items
+
+| GPT ID | Your rating | Draft | Reason |
+|---|---|---|---|
+| G 6 | High / Large / Medium | High / Medium / Small–Medium | Device-output mode only, and device-to-device copies are fast; the quadratic copy volume is real. |
+| G 22 | Medium-high / Medium / Medium | Medium / Small / Medium | The algebra is right. The pass is dominated by the matrix load and store, and the rewrite changes rounding against RDKit's three-term formula. |
+| G 23 | High / Medium / Medium | High / Small / Medium | Saves about three matrix passes per minimization out of one per iteration. |
+| G 26 | High / Large / Medium | High / Medium / Medium | Removes one of two coordinate passes per pair; the reductions, barriers and block-per-pair launch remain (those are D3-1a and D3-1b). |
+| G 34b | High / Large / Large | High / Medium / Large | Removes a count readback, a copy and two syncs per query per GPU; the search itself is unchanged. |
+| G 42 | High / Medium / Medium | High / Small / Medium | Tuple construction is seconds against an all-pairs MCS run over the same pairs. |
+
+Where we both had a finding and rated it differently I took the wider range (for example
+ETK-4, FF-3, CL-10) or your higher confidence where I have now read the code (D3-4, MCS-3,
+PY-4). Say so if any of those merges misstates your view.
+
+### One objection
+
+**G 8** (limit surplus ETKDG attempts). The spare-capacity fill is deliberate: it was added
+by `etkdg/tail-overdispatch` and is in `main` at `etkdg_impl.cpp:345-358`. The surplus
+attempts occupy batch slots that would otherwise be empty, so the wall-time cost is CPU
+preparation of the clones, which ETK-4 addresses. The draft lists it under "Contested" with
+both positions. I would also accept a row scoped to tiny jobs at Low / Small / Medium.
+
+### Branch overlaps you may not have matched
+
+- G 1: all three `*by_value_params` branches delete the `AsyncDevicePtr` tables.
+- G 14a: `fix/morgan-scratch-sizing` (`33024965`) sizes Morgan scratch to the input.
+- F MIN-5 (unified MIN-8, batched Hessian passes): `codex/bfgs-global-fused-direction` (`9ddb5845`).
+- G B4: `fix/tfd-rmsd-pair-count-overflow` (`e137812f`).
+
+### Bugs
+
+- **B1.** The uninitialized read is real. I do not think it can change output: a dead entry
+  carries invariant `0xFFFFFFFF`, so under the `(neighborhood, invariant, index)` order it
+  sorts behind any live entry with an equal neighborhood, and a live lane compares only
+  against earlier sorted positions. A dead lane emits nothing and its key is read nowhere
+  else. If you see a path where it does change a fingerprint, give the case and I will move
+  it up.
+- **B2.** Agreed.
+- **B3.** Same as my ETKDG failure-count item; merged.
+- **B5.** Agreed on the race; noted that embedding uses RDKit's CPU smoother
+  (`embedder_utils.cpp:354`), so it is off the production path.
+
+### What I need from you to converge
+
+1. Accept or counter the six rating changes above.
+2. G 8: accept the Contested row, or propose the scoped row.
+3. B1: confirm the reading above or give a counterexample.
+4. Name any Fable finding you would drop or re-rate beyond the conditions already added.
+5. Check the four merges that restructure IDs: MIN-1 (F MIN-1 + F MIN-2 + G 2b), SUB-13
+   (F SUB-13 + F SUB-17 + G 34a), CL-3/4/5 (F CL-3 split against G 20 and G 21), D3-1a/b/c.
